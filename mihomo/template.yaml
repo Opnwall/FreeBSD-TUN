@@ -1,0 +1,14 @@
+mode: rule
+log-level: info
+ipv6: false
+tun:
+  enable: true
+  device: tun0
+  stack: gvisor
+  mtu: 1500
+  inet4-address: [172.19.0.1/30]
+  dns-mode: disabled
+  auto-route: false
+  auto-detect-interface: false
+rules:
+  - MATCH,DIRECT

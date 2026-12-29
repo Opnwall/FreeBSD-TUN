@@ -1,0 +1,24 @@
+name: Build mihomo · FreeBSD amd64 TUN
+on:
+  push:
+    branches: [main, 'codex/**']
+    paths: ['mihomo/**', '!mihomo/**/*.md', '.github/workflows/mihomo.yml', '.github/workflows/build.yml', 'Makefile']
+  pull_request:
+    branches: [main]
+    paths: ['mihomo/**', '!mihomo/**/*.md', '.github/workflows/mihomo.yml', '.github/workflows/build.yml', 'Makefile']
+  workflow_dispatch:
+  schedule:
+    - cron: '37 * * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      core: mihomo
+      binary: clash-meta-freebsd-amd64
+      upstream: MetaCubeX/mihomo

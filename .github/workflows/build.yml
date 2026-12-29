@@ -1,0 +1,200 @@
+name: FreeBSD TUN pipeline
+on:
+  workflow_call:
+    inputs:
+      core:
+        required: true
+        type: string
+      binary:
+        required: true
+        type: string
+      upstream:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: freebsd-amd64-${{ inputs.core }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  upstream:
+    defaults:
+      run:
+        working-directory: ${{ inputs.core }}
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check latest upstream stable release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/check-upstream.sh
+
+  build:
+    needs: upstream
+    outputs:
+      migrated: ${{ steps.prepare.outputs.migrated }}
+    if: needs.upstream.outputs.build == 'true'
+    env:
+      MIHOMO_VERSION: ${{ needs.upstream.outputs.version }}
+      SING_BOX_VERSION: ${{ needs.upstream.outputs.version }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.core }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ inputs.core }}/.go-version
+          cache: false
+      - name: Test deterministic patch migration
+        run: python3 scripts/test-migrate-patch.py
+      - name: Prepare sources and migrate FreeBSD TUN patches if needed
+        id: prepare
+        run: scripts/prepare.sh
+      - name: Test UDP fragment reassembly and overlap rejection
+        working-directory: ${{ inputs.core }}/.build/sing-tun
+        run: go test -v udp_reassembly.go udp_reassembly_test.go
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: freebsd-amd64-${{ inputs.core }}-${{ runner.os }}-${{ hashFiles(format('{0}/.go-version', inputs.core), format('{0}/build.env', inputs.core), format('{0}/patches/**', inputs.core), format('{0}/.build/{0}/go.sum', inputs.core)) }}
+      - name: Build FreeBSD x86-64 binary
+        run: scripts/build.sh
+      - name: Verify target and archive
+        run: |
+          file dist/${{ inputs.binary }} | tee dist/file.txt
+          grep -q 'ELF 64-bit.*x86-64.*FreeBSD' dist/file.txt
+          xz --test dist/${{ inputs.binary }}.xz
+          (cd dist && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.core }}-freebsd-amd64-tun
+          path: |
+            ${{ inputs.core }}/dist/${{ inputs.binary }}.xz
+            ${{ inputs.core }}/dist/SHA256SUMS
+            ${{ inputs.core }}/dist/build-info.txt
+          if-no-files-found: error
+
+      - name: Save migrated patch candidates
+        if: steps.prepare.outputs.migrated == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: tun-patch-update
+          include-hidden-files: true
+          path: ${{ inputs.core }}/.build/patch-update/
+          if-no-files-found: error
+
+  smoke:
+    needs: build
+    defaults:
+      run:
+        working-directory: ${{ inputs.core }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.core }}-freebsd-amd64-tun
+          path: ${{ inputs.core }}/dist
+      - name: Test real TUN IPv4/IPv6 TCP/UDP forwarding on FreeBSD amd64
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.3'
+          arch: amd64
+          prepare: command -v python3 >/dev/null 2>&1 || pkg install -y python3
+          run: |
+            cd ${{ inputs.core }} || exit 1
+            if sh scripts/smoke-freebsd.sh; then
+              echo 0 > dist/network/test-exit-status
+            else
+              echo 1 > dist/network/test-exit-status
+            fi
+      - name: Require successful TUN forwarding tests
+        run: test "$(cat dist/network/test-exit-status)" = 0
+
+      - name: Save TUN traffic test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: tun-network-tests
+          path: |
+            ${{ inputs.core }}/dist/network/
+            ${{ inputs.core }}/dist/smoke-*.log
+          if-no-files-found: warn
+
+  release:
+    needs: [upstream, build, smoke]
+    concurrency: freebsd-tun-publish
+    env:
+      VERSION: ${{ needs.upstream.outputs.version }}
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    defaults:
+      run:
+        working-directory: ${{ inputs.core }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.core }}-freebsd-amd64-tun
+          path: ${{ inputs.core }}/dist
+      - name: Download tested patch migration
+        if: needs.build.outputs.migrated == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: tun-patch-update
+          path: ${{ inputs.core }}/.build/patch-update
+      - name: Save patches only after compilation and FreeBSD tests pass
+        if: needs.build.outputs.migrated == 'true'
+        env:
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          git fetch origin main
+          git diff --quiet "$EXPECTED_SHA" origin/main -- . ../.github/workflows/build.yml ../.github/workflows/${{ inputs.core }}.yml || {
+            echo 'Main changed during testing; retry against the new source.' >&2
+            exit 1
+          }
+          cp .build/patch-update/patches/*.patch patches/
+          mv patches/bases .build/previous-patch-bases
+          cp -R .build/patch-update/patches/bases patches/bases
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add patches
+          git diff --cached --check
+          git commit -m "Migrate ${{ inputs.core }} FreeBSD TUN patches for upstream ${VERSION}"
+          git rebase origin/main
+          git push origin HEAD:main
+      - name: Read release version
+        run: |
+          RELEASE_COMMIT=$(git rev-parse HEAD)
+          echo "RELEASE_COMMIT=$RELEASE_COMMIT" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${{ inputs.core }}-v${VERSION}-freebsd-amd64-${RELEASE_COMMIT::7}" >> "$GITHUB_ENV"
+      - name: Publish FreeBSD amd64 build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf 'FreeBSD x86-64 · TUN（system / gvisor / mixed）\n\n上游：${{ inputs.upstream }} v%s\n' "$VERSION" > release-notes.md
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+            gh release edit "$RELEASE_TAG" --title "${{ inputs.core }} ${VERSION} · FreeBSD x86-64 TUN" --notes-file release-notes.md
+          else
+            gh release create "$RELEASE_TAG" dist/* --target "$RELEASE_COMMIT" --title "${{ inputs.core }} ${VERSION} · FreeBSD x86-64 TUN" --notes-file release-notes.md
+          fi
