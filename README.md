@@ -20,7 +20,3 @@ main 分支构建通过 FreeBSD 14.3 虚拟机的三栈 IPv4/IPv6、TCP/UDP 转�
 ## 本地构建
 
 在 Linux 或 macOS 安装 Go 1.27.4、Make、Bash、Git、Python 3、curl、jq、patch、tar 和 xz，确保能访问 GitHub 与 Go 模块源。运行上表命令或 `make -j2 -k all` 并行编译。结果分别在 `sing-box/dist/` 和 `mihomo/dist/`。本地使用各目录 build.env 中的版本，可通过 SING_BOX_VERSION 或 MIHOMO_VERSION 指定版本号（不含 v）。重新准备源码前清理对应内核生成的 .build 目录。
-
-## 源码来源
-
-合并自 [Opnwall/freebsd-sing-box](https://github.com/Opnwall/freebsd-sing-box/tree/ffe034c758b9e03ead87d7a921d96c4d57d76618) 和 [Opnwall/freebsd-mihomo](https://github.com/Opnwall/freebsd-mihomo/tree/8573a52acfa4702a12fa93b1982ba5fd8d979ccc)。两套补丁及其基线独立维护，来源和使用限制见各内核说明。
